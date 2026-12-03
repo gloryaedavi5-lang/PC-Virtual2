@@ -10,7 +10,7 @@ empregos:
   configurar:
     Executa em: windows-latest
     tempo limite em minutos: 360
-
+  
     etapas:
       - nome: Instalar Tailscale
         shell: pwsh
