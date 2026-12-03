@@ -1,0 +1,262 @@
+Nome: Configuração de Área de Trabalho Remota do Windows
+
+em:
+  workflow_dispatch:
+
+permissões:
+  conteúdo: leia
+
+empregos:
+  configurar:
+    Executa em: windows-latest
+    tempo limite em minutos: 360
+
+    etapas:
+      - nome: Instalar Tailscale
+        shell: pwsh
+        executar: |
+          $ErrorActionPreference = "Parar"
+
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+          $installer = Join-Path $env:TEMP "tailscale.msi"
+          $ts = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
+
+          se (!(Test-Path $ts)) {
+              Invoke-WebRequest -Uri $url -OutFile $installer
+
+              se (!(Test-Path $installer) -ou
+                  (Obter-Item $instalador).Comprimento -eq 0) {
+                  throw "Download do Tailscale inválido."
+              }
+
+              $process = Iniciar-Processo msiexec.exe
+                  -ArgumentList "/i `"$installer`" /qn /norestart" `
+                  -Aguarde -Passar
+
+              Remover-Item $installer -Forçar -AçãoDeErro ContinuarSilenciosamente
+
+              se ($process.ExitCode -notin @(0, 3010)) {
+                  throw "Falha na instalação: $($process.ExitCode)"
+              }
+          }
+
+          se (!(Test-Path $ts)) {
+              lançar "Tailscale.exe não encontrado."
+          }
+
+          $service = Get-Service -Name Tailscale -ErrorAction Stop
+
+          se ($service.Status -ne "Em execução") {
+              Iniciar serviço Tailscale
+          }
+
+          Write-Host "Tailscale instalado."
+
+      - nome: Conectar Escama de Cauda
+        shell: pwsh
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        executar: |
+          $ErrorActionPreference = "Parar"
+
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTH_KEY)) {
+              throw "Segredo TAILSCALE_AUTH_KEY não configurado."
+          }
+
+          $ts = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
+
+          $ip = & $ts ip -4 2>$null |
+              Selecionar-Objeto -Primeiro 1
+
+          if ([string]::IsNullOrWhiteSpace($ip)) {
+              & $ts para cima `
+                  "--auth-key=$($env:TAILSCALE_AUTH_KEY)" `
+                  "--hostname=windows-rdp" `
+                  "--accept-dns=false"
+
+              se ($LASTEXITCODE -ne 0) {
+                  lançar "Erro ao conectar ao Tailscale."
+              }
+          }
+
+          $ip = $null
+
+          para ($i = 0; $i -lt 30; $i++) {
+              $result = & $ts ip -4 2>$null
+              $ip = ($result | Select-Object -First 1)
+
+              if (![string]::IsNullOrWhiteSpace($ip)) {
+                  $ip = $ip.Trim()
+                  quebrar
+              }
+
+              Iniciar-Dormir-Segundos 2
+          }
+
+          if (!$ip) {
+              lance "IP Tailscale não foi atribuído."
+          }
+
+          "TAILSCALE_IP=$ip" | Arquivo de saída `
+              -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          Write-Host "Tailscale conectado: $ip"
+
+      - nome: Configurar RDP
+        shell: pwsh
+        env:
+          SENHA_RDP: ${{ secrets.RDP_PASSWORD }}
+        executar: |
+          $ErrorActionPreference = "Parar"
+
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+
+          if (!$principal.IsInRole(
+              [Security.Principal.WindowsBuiltInRole]::Administrator
+          )) {
+              throw "Execute o runner com permissões administrativas."
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+              throw "Secret RDP_PASSWORD não configurado."
+          }
+
+          $senha = ConverterPara-StringSegura
+              $env:RDP_PASSWORD -AsPlainText -Force
+
+          $user = Get-LocalUser -Name "rdpuser"
+              -ErrorAction SilentlyContinue
+
+          se ($null -eq $user) {
+              Novo-UsuárioLocal `
+                  -Nome "rdpuser" `
+                  -Senha $senha `
+                  -Descrição "Usuário RDP" `
+                  -PasswordNeverExpires
+          }
+          else {
+              Set-LocalUser `
+                  -Nome "rdpuser" `
+                  -Senha $senha `
+                  -PasswordNeverExpires $true
+
+              Enable-LocalUser -Name "rdpuser"
+          }
+
+          $group = Get-LocalGroup -SID "S-1-5-32-555"
+          $userSid = (Get-LocalUser -Name "rdpuser").SID.Value
+
+          $members = Get-LocalGroupMember `
+              -Grupo $group.Name
+
+          se (!($members | Where-Object {
+              $_.SID.Value -eq $userSid
+          })) {
+              Add-LocalGroupMember `
+                  -Grupo $group.Name `
+                  -Membro "rdpuser"
+          }
+
+          $adminGroup = Get-LocalGroup -SID "S-1-5-32-544"
+
+          $adminMembers = Get-LocalGroupMember `
+              -Grupo $adminGroup.Name
+
+          se (!($adminMembers | Where-Object {
+              $_.SID.Value -eq $userSid
+          })) {
+              Add-LocalGroupMember `
+                  -Grupo $adminGroup.Name `
+                  -Membro "rdpuser"
+          }
+
+          $registry = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
+
+          Definir-Propriedade-do-Item `
+              -Caminho $registry `
+              -Nome "fDenyTSConnections" `
+              -Valor 0
+
+          Definir-Propriedade-do-Item `
+              -Caminho "$registry\WinStations\RDP-Tcp" `
+              -Nome "Autenticação do Usuário" `
+              -Valor 1
+
+          Set-Service TermService -StartupType Automático
+          Iniciar serviço Serviço de término
+
+          Get-NetFirewallRule -Name "Tailscale-RDP-TCP"
+              -ErrorAction SilentlyContinue |
+              Remover regra do firewall de rede
+
+          New-NetFirewallRule `
+              -Nome "Tailscale-RDP-TCP" `
+              -Nome de exibição "RDP através do Tailscale"
+              -Direção de entrada
+              -Protocolo TCP
+              -PortaLocal 3389
+              -RemoteAddress "100.64.0.0/10" `
+              -Ação Permitir `
+              -Perfil Qualquer
+
+          Write-Host "Configuração RDP concluída."
+
+      - nome: Testar RDP
+        shell: pwsh
+        executar: |
+          $ErrorActionPreference = "Parar"
+
+          $listening = $false
+
+          para ($i = 0; $i -lt 20; $i++) {
+              $listener = Get-NetTCPConnection `
+                  -PortaLocal 3389
+                  -Estado Ouvir `
+                  -ErrorAction SilentlyContinue
+
+              if ($listener) {
+                  $listening = $true
+                  quebrar
+              }
+
+              Início-Aguarde-Segundos 3
+          }
+
+          if (!$listening) {
+              throw "O serviço RDP não está ouvindo na porta 3389."
+          }
+
+          Write-Host "Porta RDP está ouvindo."
+
+      - nome: Exibir informações de conexão
+        shell: pwsh
+        executar: |
+          $summary = @"
+          ## Área de Trabalho Remota do Windows
+
+          - IP: $env:TAILSCALE_IP
+          - Porta: 3389
+          - Nome de usuário: rdpuser
+          - Senha: Segredo do GitHub RDP_PASSWORD
+          - Rede: Tailscale
+          - NLA: Ativado
+          - Status: Configurado
+          "@
+
+          Add-Content $env:GITHUB_STEP_SUMMARY $summary
+
+          Write-Host "Configuração finalizada."
+          Write-Host "Conecte-se em: $($env:TAILSCALE_IP):3389"
+
+      - nome: Manter sessão ativa
+        shell: pwsh
+        executar: |
+          # Mantém a VM ligada (o job termina = a máquina foi destruída).
+          # Para encerrar antes, use "Cancelar fluxo de trabalho".
+          $end = (Get-Date).AddMinutes(350)
+
+          enquanto ((Get-Date) -lt $end) {
+              Write-Host "Ativo: $(Get-Date -Format 'HH:mm:ss')"
+              Iniciar-Dormir -Segundos 60
+          }
